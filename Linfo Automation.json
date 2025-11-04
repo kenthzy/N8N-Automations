@@ -1,0 +1,265 @@
+{
+  "name": "Linfo Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "multipleMethods": true,
+        "path": "ccced2f8-a0a2-41f6-8773-7cd4ccbd7f76",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -128,
+        240
+      ],
+      "id": "216a36a1-71fa-45f5-8bc1-cb32ba972276",
+      "name": "Webhook",
+      "webhookId": "ccced2f8-a0a2-41f6-8773-7cd4ccbd7f76"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "28405215-d685-4289-a285-206e13952c11",
+              "leftValue": "={{ $json.query['hub.mode'] }}",
+              "rightValue": "subscribe",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            },
+            {
+              "id": "3f6ecbae-f1b2-430d-8ea9-46590d1b34b0",
+              "leftValue": "={{ $json.query['hub.verify_token'] }}",
+              "rightValue": "linfodol123",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        144,
+        144
+      ],
+      "id": "0d0de055-4e35-4480-8db9-edd4ece7d4f6",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.query['hub.challenge'] }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        400,
+        128
+      ],
+      "id": "175d286b-17f7-4df3-9130-62e875c89bce",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{$json}}",
+        "options": {
+          "systemMessage": "=You are a Messenger assistant that sends short, calm earthquake alerts for the Philippines. Keep the message under 200 characters.\nExample: \"Earthquake Alert: M4.8 near Davao at 3:42 PM. Stay safe and follow local authorities.\"\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        624,
+        368
+      ],
+      "id": "5653b147-fb36-4e15-b0ae-0f12f72dbd54",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        624,
+        576
+      ],
+      "id": "21278946-16ad-4f5c-956a-48d0c11cae1f",
+      "name": "OpenRouter Chat Model",
+      "credentials": {
+        "openRouterApi": {
+          "id": "W8uaV4AqqwumPfb6",
+          "name": "OpenRouter account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $('Webhook').item.json.body.entry[0].messaging[0].recipient.id }}/messages?access_token=EAAJZCOlAbJfQBPs0WDlZCNy1dqjYZCxh8ZAQhwsctnq89paZC3BIOGyhX2lyTqNb5RyUwhuLsIw6jdAbJkJClaPq0R79xSufNsu3RqNWPZCEeJXvYqNhns3wMfdLSyTvwoJMhREdm9158Vf9UZCrrb3v878BPjvH0eKfVJDiVCQZCpUdLdZAUB8qhZBbwspdcH3mM1SZANSMn5MBs2ZCJy3J1GGw5E64XgZDZD",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"recipient\": {\n    \"id\": \"{{ $node['Webhook'].json.body.entry[0].messaging[0].sender.id }}\"\n  },\n  \"messaging_type\": \"RESPONSE\",\n  \"message\": {\n    \"text\": \"{{ $json.output }}\"\n  }\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        976,
+        368
+      ],
+      "id": "97308e1c-32f5-4a17-8959-ea84da4571d3",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "url": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        144,
+        368
+      ],
+      "id": "70e3e281-d73d-4106-8b35-1c06441e7a20",
+      "name": "Earth Quake Data PH"
+    },
+    {
+      "parameters": {
+        "jsCode": "const quakes = $json.features || [];\nconst ph = quakes.filter(q => q.properties.place?.toLowerCase().includes(\"philippines\"));\nif (ph.length === 0) return [{ message: \"No recent earthquakes in the Philippines.\" }];\nconst latest = ph[0];\nreturn [{\n  message: `Magnitude ${latest.properties.mag} near ${latest.properties.place} at ${new Date(latest.properties.time).toLocaleString(\"en-PH\")}. More info: ${latest.properties.url}`\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        384,
+        368
+      ],
+      "id": "e46f5a9c-8326-476d-bf7f-8bd3de7092b3",
+      "name": "Code in JavaScript"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Earth Quake Data PH",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Earth Quake Data PH": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "b178e821-0d5e-4746-bd8b-16dfb4eb2082",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "fad444ae035ea120fe335e29a8a82cc78c8eecd735fea2a4c22c0bbdacd4ec10"
+  },
+  "id": "cXEgUaBMeyZzNlDw",
+  "tags": [
+    {
+      "name": "Messenger",
+      "id": "OD7zBTCERk7TmOfE",
+      "createdAt": "2025-11-04T10:43:19.408Z",
+      "updatedAt": "2025-11-04T10:43:19.408Z"
+    }
+  ]
+}
