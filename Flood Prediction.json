@@ -1,0 +1,359 @@
+{
+  "name": "Flood Prediction",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "return items.flatMap(item => {\n  const body = item.json.body;\n  const rows = Array.isArray(body) ? body : [body];\n  return rows.map(row => ({ json: row }));\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        128
+      ],
+      "id": "bec981b9-7109-4b27-8122-b59f15fc8aa6",
+      "name": "Normalize Data"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// FLOOD PREDICTION SYSTEM — MONTALBAN SAN JOSE BRIDGE\n// PAGASA: 20-30m | LIDAR: 14-1m (14=empty, 1=full)\n// Alert: 22.4m | Alarm: 23.0m | Critical: 23.6m\n// ============================================\n\nconst CONFIG = {\n  predictionHours: 3,\n\n  // Reed switch tipping bucket\n  reedMmPerImpulse: 0.2,\n\n  // ============================================\n  // SENSOR PHYSICAL CONFIG\n  // ============================================\n  sensorHeight_m: 14,   // actual mounting height\n  lidarMin_m: 0.3,      // sensor capability (not calibration floor)\n  lidarMax_m: 14,       // dry reading\n  calibratedFloor_m: 1, // IMPORTANT: used in your calibration table\n\n  pagasaMin_m: 20,\n  pagasaMax_m: 30,\n\n  rain: {\n    acc_low:  [0,  0,   30, 80],\n    acc_high: [50, 100, 200, 200],\n\n    int_low:  [0,  0,  10, 25],\n    int_high: [15, 30, 60, 60],\n  },\n\n  water: {\n    // Inverted scale (0–13)\n    level_low:  [0,   0,   2,    3.12],\n    level_high: [2.6, 3.9, 13,   13],\n\n    rate_slow: [0,   0,    0.15, 0.40],\n    rate_fast: [0.3, 0.55, 2.0,  2.0],\n\n    pagasa: {\n      low:      [20.0, 20.0, 21.0, 21.5],\n      warning:  [21.0, 21.5, 22.2, 22.4],\n      action:   [22.2, 22.4, 22.7, 23.0],\n      alarm1:   [22.7, 23.0, 23.3, 23.6],\n      alarm2:   [23.3, 23.6, 24.0, 25.0],\n      critical: [23.6, 24.2, 30.0, 30.0],\n    },\n  },\n\n  alertThresholds: {\n    low:  0.35,\n    high: 0.65,\n  },\n};\n\n// ============================================\n// MEMBERSHIP FUNCTION\n// ============================================\n\nfunction trapezoidal(x, [a, b, c, d]) {\n  if (x <= a || x >= d) return 0;\n  if (x >= b && x <= c) return 1;\n  if (x < b) return (x - a) / (b - a);\n  return (d - x) / (d - c);\n}\n\n// ============================================\n// CALIBRATED MAX INVERTED (FIXED = 13)\n// ============================================\n\nfunction getMaxInverted() {\n  return CONFIG.sensorHeight_m - CONFIG.calibratedFloor_m; // 14 - 1 = 13\n}\n\n// ============================================\n// MAPPING: INVERTED → PAGASA\n// ============================================\n\nfunction mapLocalToPagasa(invertedLevel) {\n  const maxInverted = getMaxInverted();\n  return (invertedLevel / maxInverted) *\n         (CONFIG.pagasaMax_m - CONFIG.pagasaMin_m) +\n         CONFIG.pagasaMin_m;\n}\n\n// ============================================\n// PREDICTION\n// ============================================\n\nfunction predictFutureWaterLevel(level, rate, hours) {\n  const maxInverted = getMaxInverted();\n  return Math.min(level + rate * hours, maxInverted);\n}\n\n// ============================================\n// FUZZIFICATION\n// ============================================\n\nfunction fuzzifyRain(acc, intensity) {\n  return {\n    acc_low:  trapezoidal(acc, CONFIG.rain.acc_low),\n    acc_high: trapezoidal(acc, CONFIG.rain.acc_high),\n    int_low:  trapezoidal(intensity, CONFIG.rain.int_low),\n    int_high: trapezoidal(intensity, CONFIG.rain.int_high),\n  };\n}\n\nfunction fuzzifyWater(level, rate, pagasaLevel) {\n  return {\n    level_low:  trapezoidal(level, CONFIG.water.level_low),\n    level_high: trapezoidal(level, CONFIG.water.level_high),\n    rate_slow:  trapezoidal(rate, CONFIG.water.rate_slow),\n    rate_fast:  trapezoidal(rate, CONFIG.water.rate_fast),\n\n    pagasa_low:      trapezoidal(pagasaLevel, CONFIG.water.pagasa.low),\n    pagasa_warning:  trapezoidal(pagasaLevel, CONFIG.water.pagasa.warning),\n    pagasa_action:   trapezoidal(pagasaLevel, CONFIG.water.pagasa.action),\n    pagasa_alarm1:   trapezoidal(pagasaLevel, CONFIG.water.pagasa.alarm1),\n    pagasa_alarm2:   trapezoidal(pagasaLevel, CONFIG.water.pagasa.alarm2),\n    pagasa_critical: trapezoidal(pagasaLevel, CONFIG.water.pagasa.critical),\n  };\n}\n\n// ============================================\n// DEFUZZIFICATION\n// ============================================\n\nfunction defuzzify(rules) {\n  let num = 0, den = 0;\n  for (const r of rules) {\n    num += r.strength * r.output;\n    den += r.strength;\n  }\n  return den === 0 ? 0 : num / den;\n}\n\n// ============================================\n// RISK CALCULATIONS\n// ============================================\n\nfunction computeRainRisk(r) {\n  return defuzzify([\n    { strength: Math.max(r.acc_high, r.int_high), output: 0.85 },\n    { strength: Math.min(r.acc_high, r.int_high), output: 0.95 },\n    { strength: Math.min(r.acc_low, r.int_low),   output: 0.15 },\n  ]);\n}\n\nfunction computeWaterRisk(w) {\n  return defuzzify([\n    { strength: w.pagasa_critical,                          output: 1.00 },\n    { strength: w.pagasa_alarm2,                            output: 0.90 },\n    { strength: w.pagasa_alarm1,                            output: 0.80 },\n    { strength: Math.max(w.pagasa_action, w.level_high),    output: 0.70 },\n    { strength: w.pagasa_warning,                           output: 0.50 },\n    { strength: Math.min(w.pagasa_low, w.level_low),        output: 0.15 },\n  ]);\n}\n\nfunction computeFloodRisk(rainRisk, waterRisk) {\n  const bothHigh   = Math.min(rainRisk, waterRisk);\n  const eitherOnly = Math.max(rainRisk, waterRisk) * (1 - bothHigh);\n  const bothLow    = Math.min(1 - rainRisk, 1 - waterRisk);\n\n  return defuzzify([\n    { strength: bothHigh,   output: 1.00 },\n    { strength: eitherOnly, output: 0.78 },\n    { strength: bothLow,    output: 0.08 },\n  ]);\n}\n\n// ============================================\n// ALERT SYSTEM\n// ============================================\n\nfunction getAlertLevel(risk) {\n  if (risk >= CONFIG.alertThresholds.high) return 'HIGH';\n  if (risk >= CONFIG.alertThresholds.low)  return 'MODERATE';\n  return 'LOW';\n}\n\n// ============================================\n// MAIN PREDICTION\n// ============================================\n\nfunction predictFlood(data) {\n  const predictedLevel = predictFutureWaterLevel(\n    data.waterLevel,\n    data.rate,\n    CONFIG.predictionHours\n  );\n\n  const rain  = fuzzifyRain(data.accumulation, data.intensity);\n  const water = fuzzifyWater(predictedLevel, data.rate, data.pagasaLevel);\n\n  const rainRisk  = computeRainRisk(rain);\n  const waterRisk = computeWaterRisk(water);\n  const floodRisk = computeFloodRisk(rainRisk, waterRisk);\n\n  return {\n    currentLevel: data.waterLevel,\n    predictedLevel,\n    rainRisk,\n    waterRisk,\n    floodRisk,\n    alert: getAlertLevel(floodRisk),\n  };\n}\n\n// ============================================\n// n8n EXECUTION\n// ============================================\n\nconst outputItems = items.map(item => {\n  const body = item.json.body ?? item.json;\n\n  // --- RAIN ---\n  const reedCount    = body.reed_count ?? 0;\n  const reedRainfall = reedCount * CONFIG.reedMmPerImpulse;\n\n  const accumulation = body.rain_mm ?? reedRainfall;\n  const intensity    = accumulation / CONFIG.predictionHours;\n\n  // --- LIDAR ---\n  const lidarRaw   = parseFloat(body.lidar ?? CONFIG.lidarMax_m);\n  const lidarValid = !isNaN(lidarRaw) && lidarRaw > 0;\n\n  const lidarDistance = lidarValid\n    ? Math.max(CONFIG.calibratedFloor_m, Math.min(CONFIG.sensorHeight_m, lidarRaw))\n    : CONFIG.sensorHeight_m;\n\n  // PHYSICS-CORRECT INVERSION\n  const waterLevel = CONFIG.sensorHeight_m - lidarDistance;\n\n  // --- RATE ---\n  const rate = parseFloat(body.rate ?? 0.3);\n\n  // --- PAGASA FUSION ---\n  const realPagasa    = parseFloat(body.pagasa ?? 0);\n  const derivedPagasa = mapLocalToPagasa(waterLevel);\n\n  const pagasaValid = realPagasa >= CONFIG.pagasaMin_m &&\n                      realPagasa <= CONFIG.pagasaMax_m + 5;\n\n  const fusedPagasa = pagasaValid\n    ? (realPagasa * 0.7) + (derivedPagasa * 0.3)\n    : derivedPagasa;\n\n  const input = {\n    accumulation,\n    intensity,\n    waterLevel,\n    rate,\n    pagasaLevel: fusedPagasa,\n    lidarRaw,\n  };\n\n  const resultRaw = predictFlood(input);\n\n  const result = {\n    ...resultRaw,\n    predictedLevel: Number(resultRaw.predictedLevel.toFixed(3)),\n    rainRisk:       Number(resultRaw.rainRisk.toFixed(3)),\n    waterRisk:      Number(resultRaw.waterRisk.toFixed(3)),\n    floodRisk:      Number(resultRaw.floodRisk.toFixed(3)),\n    currentLevel:   Number(resultRaw.currentLevel.toFixed(3)),\n    predictedPagasa_m: Number(mapLocalToPagasa(resultRaw.predictedLevel).toFixed(2)),\n    currentPagasa_m:   Number(fusedPagasa.toFixed(2)),\n  };\n\n  return {\n    json: {\n      ...body,\n      predictionInput: input,\n      predictionResult: result,\n    },\n  };\n});\n\n// Timestamp PH\nconst now = new Date();\nconst dateTimePH = now.toLocaleString('en-PH', { timeZone: 'Asia/Manila' });\n\nfor (const item of outputItems) {\n  item.json.dateTimePH = dateTimePH;\n}\n\nreturn outputItems;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -16,
+        128
+      ],
+      "id": "064181bc-f715-4b9e-84ba-644b7ac4e65f",
+      "name": "Fuzzy Logic"
+    },
+    {
+      "parameters": {
+        "jsCode": "// CleanForSupabase Code node\n\nconst src = $input.first().json;\n\nreturn {\n  json: {\n    predictionResult: {\n      currentLevel: src.predictionResult?.currentLevel,\n      predictedLevel: src.predictionResult?.predictedLevel,\n      rainRisk: src.predictionResult?.rainRisk,\n      waterRisk: src.predictionResult?.waterRisk,\n      floodRisk: src.predictionResult?.floodRisk,\n      alert: src.predictionResult?.alert,\n    },\n  },\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        -48
+      ],
+      "id": "01d82920-bb96-4ef0-b46a-87d4d91f477f",
+      "name": "Clean Data"
+    },
+    {
+      "parameters": {
+        "tableId": "readings",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "current_level",
+              "fieldValue": "={{ $json.predictionResult.currentLevel }}"
+            },
+            {
+              "fieldId": "predicted_level",
+              "fieldValue": "={{ $json.predictionResult.predictedLevel }}"
+            },
+            {
+              "fieldId": "rain_risk",
+              "fieldValue": "={{ $json.predictionResult.rainRisk }}"
+            },
+            {
+              "fieldId": "water_risk",
+              "fieldValue": "={{ $json.predictionResult.waterRisk }}"
+            },
+            {
+              "fieldId": "flood_risk",
+              "fieldValue": "={{ $json.predictionResult.floodRisk }}"
+            },
+            {
+              "fieldId": "alert",
+              "fieldValue": "={{ $json.predictionResult.alert }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        720,
+        -48
+      ],
+      "id": "22202762-5eb9-4e4e-9d65-cae2577fadb5",
+      "name": "Send to DB",
+      "credentials": {
+        "supabaseApi": {
+          "id": "P3tNGdJcozvse2H6",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "esp32",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -448,
+        128
+      ],
+      "id": "ba7ea62f-36e6-406c-ada6-7854be1820ef",
+      "name": "Webhook",
+      "webhookId": "ddfb6656-bf11-41f0-acfd-f5af28f5025b"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v19.0/1125429420643596/feed",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "access_token",
+              "value": "EAANMb2yKZCaoBRZArJBuyl5ZCROUwz4MZBe364A9GO3mRFH8Gtr87ffUQsLnFPZBccJZAAtGO3m8AFjHHEsPirYtYvrEMkwXpkSZAB7hNxZBpJU4ZBZC3oCwxX2ZB8HF9hZADR3oJRdZAPieUCdncyARQgu67gNGpmv1QZCvM1Bpo7MeDjgvi7TZAZBMx0XAbHqcL7jhGC9hUILqZA9eSeH6FvlmIaNdCI3ZCZCnbKxhtZCUnEsOTvooxoYZD"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ message: $json.fb_message, published: true }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1008,
+        288
+      ],
+      "id": "9567c7ae-7b2b-4621-8516-caba54b1cbc3",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.predictionResult.alert }}",
+                    "rightValue": "=LOW",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "54ea2dec-92c9-4bb4-8f06-f0807ba96fd9"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "269f5b3b-c549-4cee-b633-aebc81a06edb",
+                    "leftValue": "={{ $json.predictionResult.alert }}",
+                    "rightValue": "=MODERATE",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "df76a16d-f70d-434c-8cad-341d061739a5",
+                    "leftValue": "={{ $json.predictionResult.alert }}",
+                    "rightValue": "=HIGH",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        432,
+        272
+      ],
+      "id": "fb4a7b29-cb30-40ad-bb0a-c67d66117bb0",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst waterLevel = item.predictionResult.currentLevel;\nconst predictedLevel = item.predictionResult.predictedLevel;\nconst floodRisk = item.predictionResult.floodRisk;\nconst accumulation = item.predictionInput.accumulation;\nconst intensity = parseFloat(item.predictionInput.intensity.toFixed(2));\nconst dateTime = item.dateTimePH;\n\nconst message = `Location: San Jose Bridge - Brgy San Jose Montalban Rizal\nDate and Time: ${dateTime}\nRain accumulation: ${accumulation}mm\nRain intensity: ${intensity} mm/hr\nWater Level: ${waterLevel}m\nAlert Level: MODERATE\n\nADVISORY to all residents near San Jose Bridge: A MODERATE flood alert is currently in effect. Water levels are at ${waterLevel} meters and may rise to ${predictedLevel} meters within the next three hours, with a flood risk score of ${floodRisk}. We encourage everyone to start preparing your go-bags, avoid crossing flooded roads or waterways, and keep a close eye on updates from MDRRMO Montalban Office. Stay alert and keep your household informed.\n\n#MontalbanFlood #FloodPredictionMontalban #FloodUpdate`;\n\nreturn [{ json: { ...item, fb_message: message, alert_level: \"MODERATE\" } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        736,
+        288
+      ],
+      "id": "13d50d29-b2c5-46cd-a800-16b1f5c9e3b9",
+      "name": "Moderate"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst waterLevel = item.predictionResult.currentLevel;\nconst predictedLevel = item.predictionResult.predictedLevel;\nconst floodRisk = item.predictionResult.floodRisk;\nconst accumulation = item.predictionInput.accumulation;\nconst intensity = parseFloat(item.predictionInput.intensity.toFixed(2));\nconst dateTime = item.dateTimePH;\n\nconst message = `Location: San Jose Bridge - Brgy San Jose Montalban Rizal\nDate and Time: ${dateTime}\nRain accumulation: ${accumulation}mm\nRain intensity: ${intensity} mm/hr\nWater Level: ${waterLevel}m\nAlert Level: HIGH\n\nURGENT NOTICE to all residents near San Jose Bridge: A HIGH flood alert is now active. Water levels have reached ${waterLevel} meters and are expected to climb to ${predictedLevel} meters in the next three hours, with a flood risk score of ${floodRisk}. If you are in low-lying or flood-prone areas, please evacuate now and move to higher ground. Follow all directives from MDRRMO Montalban Office. Make sure your go-bags are ready and keep your family informed. Do not wait for the water to rise before you act.\n\n#MontalbanFlood #FloodPredictionMontalban #FloodUpdate`;\n\nreturn [{ json: { ...item, fb_message: message, alert_level: \"HIGH\" } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        816,
+        448
+      ],
+      "id": "f26357ad-d910-4dff-916d-8ef48dfe0d29",
+      "name": "High"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Normalize Data": {
+      "main": [
+        [
+          {
+            "node": "Fuzzy Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fuzzy Logic": {
+      "main": [
+        [
+          {
+            "node": "Clean Data",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean Data": {
+      "main": [
+        [
+          {
+            "node": "Send to DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Moderate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "High",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Moderate": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "High": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "7c2153ce-d2ec-4630-95bd-3479dbab6a4a",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "996c4226e44c6c9f1f26f7dbe449bf8bc8a811a3d7639fe9d2995a209191deea"
+  },
+  "id": "lcajluUZBSuWnZxx",
+  "tags": [
+    {
+      "updatedAt": "2026-04-21T11:02:02.902Z",
+      "createdAt": "2026-04-21T11:02:02.902Z",
+      "id": "CZJIUlG9HPPXC5u4",
+      "name": "facebook"
+    }
+  ]
+}
